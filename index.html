@@ -204,7 +204,7 @@
         <option value="gps">GPS付きのみ</option>
         <option value="nogps">GPSなしのみ</option>
       </select>
-      <input type="file" id="photoInput" multiple accept="image/jpeg,image/jpg" style="display:none" onchange="handlePhotos(this.files)"/>
+      <input type="file" id="photoInput" multiple accept="image/jpeg,image/jpg,.jpg,.jpeg,.zip,application/zip,application/x-zip-compressed" style="display:none" onchange="handlePhotos(this.files);this.value=''"/>
       <input type="file" id="kmlInput" accept=".kml,.kmz" style="display:none" onchange="handleKML(this.files[0])"/>
       <input type="file" id="areaExcelInput" accept=".xlsx,.xls" style="display:none" onchange="handleAreaExcel(this.files[0])"/>
       <input type="file" id="areaCsvInput" accept=".csv,.txt" style="display:none" onchange="handleAreaExcel(this.files[0])"/>
@@ -310,7 +310,7 @@
     <div id="map-wrap">
       <div id="map-placeholder">
         <div class="ph-icon"><svg class="ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;flex-shrink:0;"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg></div>
-        <p>写真をドロップすると地図が表示されます</p>
+        <p>写真（またはVoiceのZIP）をドロップすると地図が表示されます</p>
       </div>
       <div id="map"></div>
       <div id="drop-overlay"><span>ここにドロップ</span></div>
@@ -527,11 +527,11 @@
       </div>
       <div style="margin-bottom:14px;">
         <div style="font-weight:700;color:var(--orange);margin-bottom:3px;">② ZIPをこのPCに転送</div>
-        <div style="color:var(--dim);">Googleドライブなどでスマホからこのパソコンにファイルを送り、展開（解凍）してJPEGファイルの状態にしておきます。</div>
+        <div style="color:var(--dim);">Googleドライブ・メール・USBなどで、スマホからこのパソコンにZIPファイルを送ります（解凍は不要です）。</div>
       </div>
       <div style="margin-bottom:14px;">
         <div style="font-weight:700;color:var(--orange);margin-bottom:3px;">③ 「ファイル → 写真を読み込む」</div>
-        <div style="color:var(--dim);">展開したJPEGファイルをまとめて選択して読み込むと、GPS・方角・メモが自動的に地図上へピン表示されます。</div>
+        <div style="color:var(--dim);">ZIPファイル（またはJPEGファイル）を選択して読み込むと、GPS・方角・メモが自動的に地図上へピン表示されます。ZIPはドラッグ＆ドロップでも読み込めます。<br><span style="color:var(--orange);">※スマホで読み込む場合は、「写真」「ギャラリー」ではなく、ZIPファイルをそのまま選んでください。Androidの仕様で、ギャラリー経由だと位置情報が除かれます。</span></div>
       </div>
       <div style="margin-bottom:14px;">
         <div style="font-weight:700;color:var(--orange);margin-bottom:3px;">④ 案件ごとに保存・整理（任意）</div>
@@ -673,7 +673,10 @@ function parseEXIF(buf){
   const userComment=decodeUserComment(exifSub[0x9286]);
   const description=ifd0[0x010E]?String(ifd0[0x010E]).replace(/\0+$/,''):null;
 
-  return{lat:(lat!==null&&!isNaN(lat))?lat:null,lng:(lng!==null&&!isNaN(lng))?lng:null,alt,dir:(dir!==null&&!isNaN(dir))?dir:null,dateTime:ifd0[0x0132]||ifd0[0x9003]||null,note:userComment||description||null};
+  // AndroidはプライバシーのためGPS項目を残したまま値を全て0にして渡すことがある（ギャラリー経由の選択時など）。
+  // 「緯度0・経度0」は実在の撮影地としてはあり得ないので、位置情報なし（除去された）として扱う。
+  const gpsRedacted=(gps[2]!==undefined||gps[4]!==undefined)&&lat===0&&lng===0;
+  return{gpsRedacted,lat:(!gpsRedacted&&lat!==null&&!isNaN(lat))?lat:null,lng:(!gpsRedacted&&lng!==null&&!isNaN(lng))?lng:null,alt:gpsRedacted?null:alt,dir:(!gpsRedacted&&dir!==null&&!isNaN(dir))?dir:null,dateTime:ifd0[0x0132]||ifd0[0x9003]||null,note:userComment||description||null};
 }
 
 function dirName(deg){const n=['北','北北東','北東','東北東','東','東南東','南東','南南東','南','南南西','南西','西南西','西','西北西','北西','北北西'];return n[Math.round(deg/22.5)%16];}
@@ -1096,12 +1099,38 @@ function deleteProject(id,e){
   showToast('削除しました','ok');
 }
 
+// 位置情報（緯度・経度）が実際に読み取れている写真かどうか（EXIFが読めなかった写真・位置が除かれた写真は false）
+function hasGps(p){return !!p&&!!p.exif&&p.exif.lat!=null&&p.exif.lng!=null;}
+
+// 選択されたファイルにZIPが含まれていれば、中のJPEGを取り出して通常の写真として扱う
+// （ZIPはAndroidの「位置情報除去」の対象外なので、スマホでも位置情報が残る）
+async function expandZipFiles(files){
+  const out=[];
+  for(const f of Array.from(files)){
+    if(/\.zip$/i.test(f.name)){
+      try{
+        await ensureJSZip();
+        const zip=await JSZip.loadAsync(await f.arrayBuffer());
+        const entries=Object.values(zip.files).filter(e=>!e.dir&&/\.jpe?g$/i.test(e.name)&&!/(^|\/)__MACOSX\//.test(e.name)&&!/(^|\/)\._/.test(e.name));
+        for(const e of entries){
+          const blob=await e.async('blob');
+          out.push(new File([blob],e.name.split('/').pop(),{type:'image/jpeg',lastModified:f.lastModified}));
+        }
+        if(!entries.length)showToast(`${f.name} の中にJPEGが見つかりません`,'err');
+      }catch(err){console.error(err);showToast(`${f.name} を開けませんでした`,'err');}
+    }else out.push(f);
+  }
+  return out;
+}
+
 async function handlePhotos(files){
   if(!files||!files.length)return;
-  const imgs=Array.from(files).filter(f=>/\.(jpe?g)$/i.test(f.name));
-  if(!imgs.length){showToast('JPEGファイルが見つかりません','err');return;}
+  showProgress(true);setProgress(0,'ファイルを確認中...');
+  const all=await expandZipFiles(files);
+  const imgs=all.filter(f=>/\.(jpe?g)$/i.test(f.name));
+  if(!imgs.length){showProgress(false);showToast('JPEGファイルが見つかりません','err');return;}
   if(!map)loadMap();
-  showProgress(true);const res=[];
+  const res=[];
   for(let i=0;i<imgs.length;i++){
     setProgress(i/imgs.length,`${i+1}/${imgs.length}: ${imgs[i].name}`);
     try{const buf=await imgs[i].arrayBuffer();const exif=parseEXIF(buf);res.push({name:imgs[i].name,exif,thumbUrl:URL.createObjectURL(imgs[i]),file:imgs[i],note:exif?.note||''});}
@@ -1110,7 +1139,23 @@ async function handlePhotos(files){
   setProgress(1,'完了');await new Promise(r=>setTimeout(r,250));showProgress(false);
   photos=[...photos,...res];updateStats();renderList();
   if(map)plotAll();
-  showToast(`${res.length}枚読込（GPS付き:${res.filter(p=>p.exif?.lat!==null).length}枚）`,'ok');
+  showToast(`${res.length}枚読込（GPS付き:${res.filter(hasGps).length}枚）`,'ok');
+  const redacted=res.filter(p=>p.exif&&p.exif.gpsRedacted).length;
+  if(redacted>0)showGpsRedactedNotice(redacted,res.length);
+}
+
+// 位置情報が除かれた写真があるときの案内（閉じるまで表示し続ける）
+function showGpsRedactedNotice(n,total){
+  let el=document.getElementById('gps-redacted-notice');
+  if(!el){
+    el=document.createElement('div');el.id='gps-redacted-notice';
+    el.style.cssText='position:fixed;left:50%;top:104px;transform:translateX(-50%);width:min(560px,calc(100vw - 24px));background:#fff8e1;border:1.5px solid #e0a800;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.22);padding:14px 16px 12px;z-index:9000;font-size:13px;line-height:1.7;color:#3d3200;';
+    document.body.appendChild(el);
+  }
+  el.innerHTML=`<div style="font-weight:800;margin-bottom:4px;">⚠ ${n}枚（全${total}枚中）は、位置情報が除かれていました</div>
+    <div>Androidでは、「写真」「ギャラリー」から選んだ写真の位置情報が、OSの仕様で自動的に除かれます（アプリの不具合ではありません）。</div>
+    <div style="margin-top:6px;"><b>対処：</b>写メモVoiceで保存した<b>ZIPファイルをそのまま</b>読み込んでください。ZIPなら位置情報が残ります。PCで読み込む場合も同じです。</div>
+    <div style="text-align:right;margin-top:8px;"><button onclick="this.closest('#gps-redacted-notice').remove()" style="height:30px;padding:0 16px;border:none;border-radius:7px;background:#e0a800;color:#fff;font-weight:700;font-size:13px;cursor:pointer;">閉じる</button></div>`;
 }
 
 // KMLの<coordinates>本文（"lng,lat,alt lng,lat,alt ..."）をGoogle Maps用のLatLng配列に変換
@@ -2225,7 +2270,7 @@ function highlightItem(idx){document.querySelectorAll('.list-item').forEach(el=>
 function setPreview(photo){ /* プレビューパネルは廃止。地図ポップアップに一本化したため何もしない */ }
 function updateStats(){
   document.getElementById('stat-photos').textContent=photos.length;
-  document.getElementById('stat-gps').textContent=photos.filter(p=>p.exif?.lat!==null).length;
+  document.getElementById('stat-gps').textContent=photos.filter(hasGps).length;
   document.getElementById('stat-memo').textContent=memos.length;
   const badge=document.getElementById('right-toggle-count');
   if(badge){badge.textContent=photos.length;badge.style.display=photos.length>0?'block':'none';}
@@ -2263,7 +2308,7 @@ function getExportPhotos(){
 
 function exportKML(){
   const target=getExportPhotos();
-  const pts=target.filter(p=>p.exif?.lat!==null);
+  const pts=target.filter(hasGps);
   if(!pts.length){showToast('GPS付き写真がありません','err');return;}
   const pms=pts.map(p=>`<Placemark><name>${esc(displayLabel(p))}</name><ExtendedData><Data name="案件"><value>${esc(p.projLabel||'未分類')}</value></Data><Data name="ファイル名"><value>${esc(p.name)}</value></Data><Data name="撮影日時"><value>${esc(p.exif.dateTime||'')}</value></Data><Data name="撮影方向"><value>${p.exif.dir!=null?p.exif.dir.toFixed(1)+'°（'+dirName(p.exif.dir)+'）':''}</value></Data><Data name="メモ"><value>${esc(p.note||'')}</value></Data></ExtendedData><Point><coordinates>${p.exif.lng.toFixed(8)},${p.exif.lat.toFixed(8)},${p.exif.alt||0}</coordinates></Point></Placemark>`).join('');
   const kml=`<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>撮影済みポイント（${new Date().toLocaleDateString('ja-JP')}）</name>${pms}</Document></kml>`;
@@ -2533,7 +2578,7 @@ function printOrderPlan(){
 
 function printReport(){
   const target=getExportPhotos();
-  const pts=target.filter(p=>p.exif?.lat!==null);
+  const pts=target.filter(hasGps);
   if(!pts.length){showToast('GPS付き写真がありません','err');return;}
 
   const win=window.open('','_blank');
